@@ -10,8 +10,10 @@ ENV_DIR ?= env/es7
 #   proof   -> sync convert rpc
 #   browser -> sync convert jrpc
 #   其它    -> 全部
-# .env 里的值是带引号的（EX_SERVICE_TYPE="proof"），比对前先去掉引号
-SERVICE_TYPE = $(subst ",,$(EX_SERVICE_TYPE))
+# .env 里的值是带引号的（EX_SERVICE_TYPE="proof"），make 的 include 不会去引号、也会把
+# 「# 注释」前的空格带进值里，所以场景值走 bash 求值（与脚本/compose 同语义）+ strip。
+ENVVAL = $(shell . ./.env 2>/dev/null && printf '%s' "$$$(1)")
+SERVICE_TYPE := $(strip $(call ENVVAL,EX_SERVICE_TYPE))
 SERVICES = $(if $(filter proof,$(SERVICE_TYPE)),sync convert rpc,$(if $(filter browser,$(SERVICE_TYPE)),sync convert jrpc,sync convert rpc jrpc))
 
 # proof-init.bash：存证索引/初始管理员（在 env/<dir>/ 下，脚本读 ../../.env）

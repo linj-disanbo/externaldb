@@ -33,7 +33,7 @@ bash check/check.sh data logs       # 只看数据健康与日志信号
 
 | 段落 | 检查内容 | 判定 |
 |---|---|---|
-| `docker` | `pull_convert` / `jrpc` / `scanner` / `erc20api` / `accountrefresh` 容器是否在跑（按 `.env` 开关决定哪些必须） | 容器不存在或非 `Up` → FAIL |
+| `docker` | `pull_convert` / `jrpc` / `scanner` / `erc20api` / `account_refresh` 容器是否在跑（按 `.env` 开关决定哪些必须） | 容器不存在或非 `Up` → FAIL |
 | `runtime` | 容器 `RestartCount`/`ExitCode`/`StartedAt`（发现 crash-loop、启动即退出）；`ES_DIR`/`MYSQL_DIR`/包目录的磁盘使用率 | 非 running → FAIL；重启 >5 次、磁盘 ≥85% → WARN；≥95% → FAIL |
 | `es` | 集群健康与未分配分片；`db01_` 前缀下 `seq_marker`/`last_seq`/`contract`/`transaction`/`account`/`block_info` 是否存在；`transaction` 文档数；**write 线程池拒绝数**；**堆使用率**；**数据盘水位** | 索引 404/文档数 0 → FAIL；429 拒绝、堆 ≥85%、盘 ≥85% → WARN；red/盘 ≥95% → FAIL |
 | `progress` convert | `seq_marker` 的最大 `seq`/`height`、文档数；`last_seq` 的 convert 进度；**间隔 8 秒再采一次看是否推进**；与链高度算落后块数 | 读不到 → FAIL；不推进 → WARN；落后超阈值 → WARN/FAIL |

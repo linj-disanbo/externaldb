@@ -5,10 +5,20 @@ include .env
 # env/es7 默认是 ES 7.17；老环境要用 7.4，把包内 env/es7.4 的内容换到 env/es7 即可
 ENV_DIR ?= env/es7
 
+# .env 同时被三方读：make 的 include、脚本里的 bash `source`、docker-compose。
+# 三者语义不同：make 会保留引号和「# 注释」前的空格（EX_SERVICE_TYPE 变成 "proof"、
+# CHAIN_TITLE 变成 "user.p.XXX." + 尾随空格），bash/compose 都会去掉。
+# 所以开关值一律走 bash 求值（与脚本/compose 同语义），再 strip 兜底。
+ENVVAL = $(shell . ./.env 2>/dev/null && printf '%s' "$$$(1)")
+EX_SERVICE_TYPE         := $(strip $(call ENVVAL,EX_SERVICE_TYPE))
+MYSQL_ENABLED           := $(strip $(call ENVVAL,MYSQL_ENABLED))
+ACCOUNT_REFRESH_ENABLED := $(strip $(call ENVVAL,ACCOUNT_REFRESH_ENABLED))
+
 # scanner / erc20api 依赖 MySQL：MYSQL_ENABLED=true 才启动（见 .env）
 ERC20_SERVICES := $(if $(filter true,$(MYSQL_ENABLED)),scanner erc20api)
 # 主币余额定时校正：ACCOUNT_REFRESH_ENABLED=true 才启动
-REFRESH_SERVICES := $(if $(filter true,$(ACCOUNT_REFRESH_ENABLED)),accountrefresh)
+# 服务名、容器名后缀、bin/ 下的二进制统一叫 account_refresh，一个变量两处用（chmod + up -d）
+REFRESH_SERVICES := $(if $(filter true,$(ACCOUNT_REFRESH_ENABLED)),account_refresh)
 
 # 初始化三个场景都跑同样两步（与 pkg 包一致，多跑没有副作用）：
 #   proof-init.bash  -> 存证索引/初始数据（env/<dir>/，脚本读 ../../.env）
@@ -36,7 +46,7 @@ quickStart:
 	@$(RUN_SERVICE_INIT)
 	@echo "============start run externaldb============"
 	@cd ./bin && chmod +x pull_convert jrpc $(ERC20_SERVICES) $(REFRESH_SERVICES)
-	@if [ "${EX_SERVICE_TYPE}" = "proof" ]; then \
+	@if [ "$(EX_SERVICE_TYPE)" = "proof" ]; then \
 		docker-compose -p ${PROJECT_NAME} up -d pull_convert; \
 	else \
 		docker-compose -p ${PROJECT_NAME} up -d pull_convert jrpc $(ERC20_SERVICES) $(REFRESH_SERVICES); \
@@ -45,7 +55,7 @@ quickStart:
 
 run:
 	@cd ./bin && chmod +x pull_convert jrpc $(ERC20_SERVICES) $(REFRESH_SERVICES)
-	@if [ "${EX_SERVICE_TYPE}" = "proof" ]; then \
+	@if [ "$(EX_SERVICE_TYPE)" = "proof" ]; then \
 		docker-compose -p ${PROJECT_NAME} up -d pull_convert; \
 	else \
 		docker-compose -p ${PROJECT_NAME} up -d pull_convert jrpc $(ERC20_SERVICES) $(REFRESH_SERVICES); \
@@ -87,7 +97,7 @@ logs-erc20api:
 	@docker-compose -p ${PROJECT_NAME} logs erc20api
 
 logs-account-refresh:
-	@docker-compose -p ${PROJECT_NAME} logs accountrefresh
+	@docker-compose -p ${PROJECT_NAME} logs account_refresh
 
 stop:
 	@docker-compose -p ${PROJECT_NAME} stop

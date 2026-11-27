@@ -18,7 +18,7 @@ externaldb-pull/
 ├── env/mysql/      包内 MySQL 8.0 的 compose（sql/schema.sql 首次启动自动建表）
 ├── env/es7/        ES 7.17.29 的 compose + proof-init.bash（默认）
 ├── env/es7.4/      ES 7.4.2 的 compose + proof-init.bash（备用，见下）
-├── docker-compose.yaml        5 个服务：pull_convert / jrpc / scanner / erc20api / accountrefresh
+├── docker-compose.yaml        5 个服务：pull_convert / jrpc / scanner / erc20api / account_refresh
 ├── Makefile                    内层一键脚本
 ├── .env                        物料表相关配置
 ├── alter-config.sh / es-init.sh / browser-init.bash / reindex-shards.sh
@@ -78,3 +78,9 @@ externaldb-pull/
   `make initES` 会打印两行（旧名 `Recreated` + 新名 `Started`），这是同一个 ES 的重建过程，不是起了两个。若旧容器残留占用 9200，用
   `docker ps -a | grep -i elastic` 查出来后 `docker rm -f <旧名>`；数据在 `${ES_DIR}` 卷里，不受改名影响。
 - `es-init.sh` 判重只看**运行中**且同名容器（`docker ps | grep -w ${ES_NAME}`），所以改名后总会打印一次 `es don't exist, to create es`，属正常。
+- **服务名 `accountrefresh` 已改名为 `account_refresh`**（容器名同步为 `${PROJECT_NAME}-account_refresh`，与 `bin/account_refresh` 一致）：
+  从旧包升级时旧容器不会自动回收，先 `docker-compose -p ${PROJECT_NAME} down`（旧容器改为 orphan，可用 `--remove-orphans` 一并清掉）
+  再 `make run`；否则会出现新容器与残留的旧 `accountrefresh` 容器同时跑余额校正。
+- `.env` 同时被 `make`、脚本里的 bash `source`、`docker-compose` 三方读取，三者对引号/行内注释的解析不一致
+  （make 会保留 `EX_SERVICE_TYPE="proof"` 的引号和 `# 注释` 前的空格）。所以 `Makefile` 里开关值一律用
+  `ENVVAL`（bash 求值）+ `strip` 读取，新增开关请照这个写法，不要再直接 `$(filter true,$(XXX))`。

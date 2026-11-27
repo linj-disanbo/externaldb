@@ -125,10 +125,10 @@ check_docker() {
     return
   fi
   local svc cnt=0
-  for svc in pull-convert jrpc scanner erc20api accountrefresh; do
+  for svc in pull-convert jrpc scanner erc20api account_refresh; do
     case "$svc" in
       scanner|erc20api) [ "${MYSQL_ENABLED:-false}" = "true" ] || continue ;;
-      accountrefresh) [ "${ACCOUNT_REFRESH_ENABLED:-false}" = "true" ] || continue ;;
+      account_refresh) [ "${ACCOUNT_REFRESH_ENABLED:-false}" = "true" ] || continue ;;
     esac
     cnt=$((cnt + 1))
     local name="${PROJECT_NAME:-ex}-${svc}"
@@ -155,10 +155,10 @@ check_runtime() {
     return
   fi
   local svc name info restarts status exitcode started
-  for svc in pull-convert jrpc scanner erc20api accountrefresh; do
+  for svc in pull-convert jrpc scanner erc20api account_refresh; do
     case "$svc" in
       scanner|erc20api) [ "${MYSQL_ENABLED:-false}" = "true" ] || continue ;;
-      accountrefresh) [ "${ACCOUNT_REFRESH_ENABLED:-false}" = "true" ] || continue ;;
+      account_refresh) [ "${ACCOUNT_REFRESH_ENABLED:-false}" = "true" ] || continue ;;
     esac
     name="${PROJECT_NAME:-ex}-${svc}"
     info="$(docker inspect -f '{{.RestartCount}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.StartedAt}}' "$name" 2>/dev/null)"
