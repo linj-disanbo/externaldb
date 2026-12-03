@@ -94,6 +94,11 @@ func (p *Process) Init() {
 			p.EnableDB = false
 		} else {
 			log.Info("[Init] Database connected")
+			// 建表只做一次：之后 SaveSeqMarker / UpdateScanProgress / UpsertAllowance
+			// 这些热路径里的 Init*Table 直接返回，不再每块每笔执行 CREATE TABLE IF NOT EXISTS。
+			if err := p.db.InitTables(); err != nil {
+				log.Error("[Init] init tables failed (will retry on first use)", "err", err)
+			}
 			// 普通主币转账统一指向该哨兵地址（见 database.NativeTransferAddress），
 			// 先确保记录行存在，避免每笔转账都去 INSERT。
 			if err := p.db.EnsureNativeTransferContract("", p.Symbol); err != nil {

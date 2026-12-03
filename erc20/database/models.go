@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql" // MySQL driver
@@ -138,8 +139,11 @@ type SeqMarker struct {
 	Type   int
 }
 
-// InitScanSeqMarkerTable 初始化扫块进度表
+// InitScanSeqMarkerTable 初始化扫块进度表（每个进程只执行一次 DDL）
 func (db *DB) InitScanSeqMarkerTable() error {
+	if db.seqMarkerReady.Load() {
+		return nil
+	}
 	query := `CREATE TABLE IF NOT EXISTS scan_seq_marker (
 		seq BIGINT UNSIGNED NOT NULL COMMENT 'chain33 seq（主键，append-only）',
 		height BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '区块高度（del seq 可能为 0）',
@@ -150,8 +154,11 @@ func (db *DB) InitScanSeqMarkerTable() error {
 		KEY idx_height (height)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='扫块 seq 进度标记'`
 
-	_, err := db.exec(query)
-	return err
+	if _, err := db.exec(query); err != nil {
+		return err
+	}
+	db.seqMarkerReady.Store(true)
+	return nil
 }
 
 // SaveSeqMarker 写入一个 seq 的进度（幂等：同一 seq 重复处理时覆盖）
@@ -201,6 +208,13 @@ func (db *DB) DeleteSeqMarkerBefore(before uint64) error {
 type DB struct {
 	conn *sql.DB
 	tx   *sql.Tx // 非 nil 时所有读写走该事务（按块处理用）
+
+	// 建表标记：CREATE TABLE IF NOT EXISTS 只做一次。
+	// 这些 Init 函数原本被放在 Save* / Get* 等热路径（每块、每笔事件）里反复调用，
+	// 每次都要拿 MDL、耗时约 3ms；置位后热路径只剩一次原子读。
+	seqMarkerReady       atomic.Bool
+	scanProgressReady    atomic.Bool
+	tokenAllowancesReady atomic.Bool
 }
 
 // exec/query/queryRow：有事务走事务，否则直连连接池
@@ -297,8 +311,28 @@ func (db *DB) Close() error {
 	return db.conn.Close()
 }
 
-// InitScanProgressTable 初始化扫描进度表
+// InitTables 一次性建好扫块所需的表，应在进程启动、还没进入按块事务前调用。
+// 这样热路径（SaveSeqMarker/UpdateScanProgress/UpsertAllowance 等每块每笔都要走的地方）
+// 的 Init*Table 只剩一次 atomic 读，不再每块每笔执行 CREATE TABLE IF NOT EXISTS。
+// 建失败不置位，下一次调用会重试。
+func (db *DB) InitTables() error {
+	if err := db.InitScanProgressTable(); err != nil {
+		return fmt.Errorf("init scan_progress: %w", err)
+	}
+	if err := db.InitScanSeqMarkerTable(); err != nil {
+		return fmt.Errorf("init scan_seq_marker: %w", err)
+	}
+	if err := db.InitTokenAllowancesTable(); err != nil {
+		return fmt.Errorf("init token_allowances: %w", err)
+	}
+	return nil
+}
+
+// InitScanProgressTable 初始化扫描进度表（每个进程只执行一次 DDL）
 func (db *DB) InitScanProgressTable() error {
+	if db.scanProgressReady.Load() {
+		return nil
+	}
 	query := `CREATE TABLE IF NOT EXISTS scan_progress (
 		id BIGINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '主键ID(固定为1，确保只有一条记录)',
 		last_block_number BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最后处理的区块号',
@@ -317,8 +351,11 @@ func (db *DB) InitScanProgressTable() error {
 
 	// 确保有一条初始记录
 	insertQuery := `INSERT IGNORE INTO scan_progress (id, last_block_number, processed_tx_count) VALUES (1, 0, 0)`
-	_, err = db.exec(insertQuery)
-	return err
+	if _, err = db.exec(insertQuery); err != nil {
+		return err
+	}
+	db.scanProgressReady.Store(true)
+	return nil
 }
 
 // GetScanProgress 获取扫描进度
@@ -940,8 +977,11 @@ type AllowanceRow struct {
 	LastUpdatedAt   time.Time
 }
 
-// InitTokenAllowancesTable 初始化授权额度表
+// InitTokenAllowancesTable 初始化授权额度表（每个进程只执行一次 DDL）
 func (db *DB) InitTokenAllowancesTable() error {
+	if db.tokenAllowancesReady.Load() {
+		return nil
+	}
 	query := `CREATE TABLE IF NOT EXISTS token_allowances (
 		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键ID',
 		owner VARCHAR(42) NOT NULL COMMENT '授权方地址',
@@ -957,8 +997,11 @@ func (db *DB) InitTokenAllowancesTable() error {
 		KEY idx_owner_amount (owner, amount)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='ERC20授权额度表'`
 
-	_, err := db.exec(query)
-	return err
+	if _, err := db.exec(query); err != nil {
+		return err
+	}
+	db.tokenAllowancesReady.Store(true)
+	return nil
 }
 
 // UpsertAllowance 插入或更新授权额度

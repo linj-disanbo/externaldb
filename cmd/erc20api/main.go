@@ -69,6 +69,11 @@ func main() {
 	}
 	defer db.Close()
 
+	// 建表只做一次：查询接口里的 Init*Table 不再每个请求执行一次 CREATE TABLE IF NOT EXISTS
+	if err := db.InitTables(); err != nil {
+		slogger.Error("Init tables failed (will retry on first use)", "err", err)
+	}
+
 	slogger.Info("Database connected successfully")
 	slogger.Info("Starting HTTP server", "port", port)
 
