@@ -73,6 +73,47 @@ type Process struct {
 	// contractCache 进程级合约缓存，避免同一地址反复发起 eth_call/eth_getCode。
 	// scanner 主循环单线程，无需加锁。
 	contractCache map[common.Address]*contractCacheEntry
+
+	// seq marker / scan_progress 缓冲：每 seqMarkerFlushEvery 块写一次，
+	// 把每块两次往返降为每 N 块两条语句。崩溃最多重放 N 块（写库幂等）。
+	SeqMarkerFlushEvery int
+	pendingMarkers      []*database.SeqMarker
+	pendingProgress     *database.ScanProgress
+}
+
+// seqMarkerFlushEvery 取 marker 落库间隔（默认 25 块）。
+func (p *Process) seqMarkerFlushEvery() int {
+	if p.SeqMarkerFlushEvery > 0 {
+		return p.SeqMarkerFlushEvery
+	}
+	return 25
+}
+
+// inBlockTx 报告是否要给整块（数据 + marker/progress）开事务。
+func (p *Process) inBlockTx() bool {
+	return !p.FixMode && p.EnableDB && p.db != nil
+}
+
+// appendSeqMarker 记一条待写 marker；攒够 seqMarkerFlushEvery 块就落库。
+func (p *Process) appendSeqMarker(m *database.SeqMarker, progress *database.ScanProgress) {
+	p.pendingMarkers = append(p.pendingMarkers, m)
+	p.pendingProgress = progress
+	if len(p.pendingMarkers) >= p.seqMarkerFlushEvery() {
+		p.flushSeqMarkers()
+	}
+}
+
+// flushSeqMarkers 批量写 marker + scan_progress。失败保留缓冲，下轮/退出前再试。
+func (p *Process) flushSeqMarkers() {
+	if p.db == nil || len(p.pendingMarkers) == 0 {
+		return
+	}
+	if err := p.db.SaveSeqMarkers(p.pendingMarkers, p.pendingProgress); err != nil {
+		log.Error("Failed to save seq markers, will retry", "err", err, "count", len(p.pendingMarkers))
+		return
+	}
+	p.pendingMarkers = p.pendingMarkers[:0]
+	p.pendingProgress = nil
 }
 
 // Init 初始化模块
@@ -214,6 +255,7 @@ func (p *Process) StartWithChain33(grpcClient chain33types.Chain33Client, grpcCo
 				return
 			}
 			if !p.FixMode && p.StartPoint >= uint64(p.EndPoint) {
+				p.flushSeqMarkers()
 				time.Sleep(time.Second)
 				continue
 			}
@@ -222,6 +264,7 @@ func (p *Process) StartWithChain33(grpcClient chain33types.Chain33Client, grpcCo
 		// 从 chain33 gRPC 按 seq 读取区块
 		blockSeq, err := p.getBlockFromChain33(int64(p.StartPoint))
 		if err != nil {
+			p.flushSeqMarkers()
 			log.Warn("Failed to get block from chain33", "err", err, "seq", p.StartPoint)
 			time.Sleep(time.Second)
 			continue
@@ -262,33 +305,58 @@ func (p *Process) StartWithChain33(grpcClient chain33types.Chain33Client, grpcCo
 			continue
 		}
 
+		// 整块数据共用一个事务：每块只 1 次 COMMIT，块内的逐笔写入由 database 层
+		// 合并成多行 INSERT（见 database/batch.go）；marker/progress 另行每 N 块批量落库。
+		var blockTx bool
+		if p.inBlockTx() {
+			ok, txErr := p.db.BeginBlock()
+			if txErr != nil {
+				log.Error("Failed to begin block transaction, will retry this seq", "err", txErr, "seq", p.StartPoint)
+				time.Sleep(time.Second)
+				continue
+			}
+			blockTx = ok
+		}
+
 		err = p.parseBlockFromChain33(blockSeq)
 		if err != nil {
+			if blockTx {
+				p.db.RollbackBlock(blockTx)
+			}
 			log.Error("Failed to parse block from chain33", "err", err, "seq", p.StartPoint)
 			time.Sleep(time.Second)
 			continue
 		}
 
+		if blockTx {
+			if cErr := p.db.CommitBlock(blockTx); cErr != nil {
+				log.Error("Failed to commit block transaction, will retry this seq", "err", cErr, "seq", p.StartPoint)
+				time.Sleep(time.Second)
+				continue
+			}
+		}
+
 		// 进度：append-only seq marker（权威游标）；同时保留旧的 height 进度便于排查。
-		// marker 写失败时不推进游标——重放该 seq（写库路径是幂等的）。
-		var detail chain33types.BlockDetail
-		if decErr := chain33types.Decode(blockSeq.BlockDetail, &detail); decErr == nil {
-			have := uint64(detail.Block.Height)
-			if !p.FixMode && p.EnableDB && p.db != nil {
-				if err = p.db.SaveSeqMarker(&database.SeqMarker{
-					Seq:    uint64(blockSeq.SyncSeq),
-					Height: have,
-					Hash:   blockSeq.Hash,
-					Type:   blockSeq.Type,
-				}); err != nil {
-					log.Error("Failed to save seq marker, will retry this seq", "err", err, "seq", blockSeq.SyncSeq)
-					time.Sleep(time.Second)
-					continue
-				}
-				blockTime := time.Unix(int64(detail.Block.BlockTime), 0)
-				if err = p.db.UpdateScanProgress(have, blockSeq.Hash, blockTime, 0); err != nil {
-					log.Error("Failed to update scan progress", "err", err, "height", have)
-				}
+		// 每 seqMarkerFlushEvery 块连同 scan_progress 一起批量落库；失败则保留缓冲重试，
+		// 不推进游标——重放该 seq（写库路径是幂等的）。
+		if p.inBlockTx() {
+			var detail chain33types.BlockDetail
+			if decErr := chain33types.Decode(blockSeq.BlockDetail, &detail); decErr == nil {
+				have := uint64(detail.Block.Height)
+				p.appendSeqMarker(
+					&database.SeqMarker{
+						Seq:    uint64(blockSeq.SyncSeq),
+						Height: have,
+						Hash:   blockSeq.Hash,
+						Type:   blockSeq.Type,
+					},
+					&database.ScanProgress{
+						LastBlockNumber:  have,
+						LastBlockHash:    blockSeq.Hash,
+						LastBlockTime:    time.Unix(int64(detail.Block.BlockTime), 0),
+						ProcessedTxCount: 0,
+					},
+				)
 			}
 		}
 
@@ -352,6 +420,8 @@ func (p *Process) Start() {
 }
 
 func (p *Process) Close() error {
+	// 退出前把缓冲的 marker/progress 落库，避免重启后多重放一段。
+	p.flushSeqMarkers()
 	if p.cli != nil {
 		p.cli.CloseConnect()
 	}

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -215,6 +216,11 @@ type DB struct {
 	seqMarkerReady       atomic.Bool
 	scanProgressReady    atomic.Bool
 	tokenAllowancesReady atomic.Bool
+
+	// 块内批量写缓冲：处于按块事务时，Save* 只入内存，CommitBlock 时按依赖顺序
+	// 展开成多行 INSERT（见 batch.go）。contracts 与删除类语句不进缓冲。
+	batchMu sync.Mutex
+	batch   batchBuffer
 }
 
 // exec/query/queryRow：有事务走事务，否则直连连接池
@@ -253,9 +259,15 @@ func (db *DB) BeginBlock() (bool, error) {
 }
 
 // CommitBlock 提交按块事务；fresh=false 表示事务是外层开的，不提交。
+// 提交前先把块内攒的行展开成多行 INSERT（失败则回滚整个事务，由上层重试该块）。
 func (db *DB) CommitBlock(fresh bool) error {
 	if !fresh || db.tx == nil {
 		return nil
+	}
+	if err := db.flushBatch(); err != nil {
+		_ = db.tx.Rollback()
+		db.tx = nil
+		return err
 	}
 	err := db.tx.Commit()
 	db.tx = nil
@@ -269,6 +281,7 @@ func (db *DB) RollbackBlock(fresh bool) {
 	}
 	_ = db.tx.Rollback()
 	db.tx = nil
+	db.clearBatch()
 }
 
 // DeleteBlockData 删除某个高度已写入的行（幂等替换：先删后插，用于重放/回滚）。
@@ -550,6 +563,11 @@ func (db *DB) SaveTransaction(tx *Transaction) error {
 		txFeeStr = nil
 	}
 
+	if db.batching() {
+		db.enqueueTransaction(tx)
+		return nil
+	}
+
 	_, err := db.exec(query,
 		tx.TxHash,
 		tx.BlockNumber,
@@ -582,6 +600,11 @@ func (db *DB) UpdateTokenBalance(address, contractAddress string, balance *big.I
 		last_tx_hash = VALUES(last_tx_hash),
 		last_tx_block_number = VALUES(last_tx_block_number),
 		last_updated_at = CURRENT_TIMESTAMP`
+
+	if db.batching() {
+		db.enqueueBalance(balanceSet, address, contractAddress, clampAmountForDB(balance).String(), txHash, blockNumber)
+		return nil
+	}
 
 	_, err := db.exec(query,
 		address,
@@ -661,6 +684,11 @@ func (db *DB) UpsertTokenBalanceMetadata(address, contractAddress, txHash string
 			last_tx_hash = VALUES(last_tx_hash),
 			last_tx_block_number = VALUES(last_tx_block_number),
 			last_updated_at = CURRENT_TIMESTAMP`
+	if db.batching() {
+		db.enqueueBalance(balanceTouch, address, contractAddress, "", txHash, blockNumber)
+		return nil
+	}
+
 	_, err := db.exec(q, address, contractAddress, txHash, blockNumber)
 	return err
 }
@@ -690,6 +718,11 @@ func (db *DB) SaveEvent(event *Event) error {
 		amountStr = clampAmountForDB(event.Amount).String()
 	} else {
 		amountStr = nil
+	}
+
+	if db.batching() {
+		db.enqueueEvent(event)
+		return nil
 	}
 
 	_, err := db.exec(query,
@@ -1019,6 +1052,11 @@ func (db *DB) UpsertAllowance(owner, spender, contractAddress string, amount *bi
 		last_block_number = VALUES(last_block_number),
 		last_updated_at = CURRENT_TIMESTAMP`
 
+	if db.batching() {
+		db.enqueueAllowance(owner, spender, contractAddress, clampAmountForDB(amount).String(), txHash, blockNumber)
+		return nil
+	}
+
 	_, err := db.exec(query,
 		owner,
 		spender,
@@ -1032,6 +1070,10 @@ func (db *DB) UpsertAllowance(owner, spender, contractAddress string, amount *bi
 
 // DeleteAllowance 删除授权记录（amount=0 时调用）
 func (db *DB) DeleteAllowance(owner, spender, contractAddress string) error {
+	// 先把同键的待写行丢掉：删除是即时执行的，若提交时再把旧行刷回去就复活了。
+	if db.batching() {
+		db.dropPendingAllowance(owner, spender, contractAddress)
+	}
 	query := `DELETE FROM token_allowances WHERE owner = ? AND spender = ? AND contract_address = ?`
 	_, err := db.exec(query, owner, spender, contractAddress)
 	return err

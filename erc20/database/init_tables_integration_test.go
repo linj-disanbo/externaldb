@@ -41,11 +41,17 @@ func TestInitTablesOnlyOnce(t *testing.T) {
 		}
 	}
 
+	// 用增量判据（同一 MySQL 里可能还有别的用例跑过同样的 DDL）
+	baseline := make(map[string]int64, 3)
+	for _, tb := range []string{"scan_progress", "scan_seq_marker", "token_allowances"} {
+		baseline[tb] = createTableCount(t, db, tb)
+	}
+
 	if err := db.InitTables(); err != nil {
 		t.Fatalf("InitTables: %v", err)
 	}
 	for _, tb := range []string{"scan_progress", "scan_seq_marker", "token_allowances"} {
-		if got := createTableCount(t, db, tb); got != 1 {
+		if got := createTableCount(t, db, tb) - baseline[tb]; got != 1 {
 			t.Fatalf("%s: InitTables 之后建表次数 = %d, want 1", tb, got)
 		}
 	}
@@ -71,7 +77,7 @@ func TestInitTablesOnlyOnce(t *testing.T) {
 	}
 
 	for _, tb := range []string{"scan_progress", "scan_seq_marker", "token_allowances"} {
-		if got := createTableCount(t, db, tb); got != 1 {
+		if got := createTableCount(t, db, tb) - baseline[tb]; got != 1 {
 			t.Fatalf("%s: 20 轮热路径之后建表次数 = %d, want 1（DDL 又跑到热路径上了）", tb, got)
 		}
 	}
