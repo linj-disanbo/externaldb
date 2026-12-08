@@ -182,7 +182,10 @@ func (cli *ESClientV7) bulkUpdate(rs []schema.Record, refresh string) error {
 			req := elasticV7.NewBulkDeleteRequest().Index(cli.index(r.Index())).Id(r.ID())
 			b.Add(req)
 		} else if r.OpType() == schema.OpUpdate {
-			req := elasticV7.NewBulkUpdateRequest().Index(cli.index(r.Index())).Id(r.ID()).Doc(json.RawMessage(r.Value()))
+			// 目标文档不存在时直接创建（doc_as_upsert）：历史数据/回滚重放里会出现
+			// "更新一个从未写入的文档"，ES 返回 document_missing_exception(404)，
+			// 整块被拒会让游标永远卡住。
+			req := elasticV7.NewBulkUpdateRequest().Index(cli.index(r.Index())).Id(r.ID()).Doc(json.RawMessage(r.Value())).DocAsUpsert(true)
 			b.Add(req)
 		}
 	}
